@@ -139,6 +139,60 @@ def remove_hooks() -> None:
         _hook_handles.clear()
 
 
+def _capture_first_decode_from_prefill(
+    engine, hidden_states, layer_id, running_ids, skip_ids, n_running, n_tokens
+):
+    """Given a prefill-shaped hidden_states tensor, append the per-request
+    "first decode token" hidden state to the decode store.
+
+    For single-request prefill this is hidden_states[-1].  For multi-request
+    batched prefill we query each running sequence's prompt length and pick
+    the corresponding boundary position.
+
+    Errors are logged at debug level and swallowed (matches existing pattern).
+    """
+    try:
+        # Single-request prefill — fast path
+        if n_running == 1:
+            rid = running_ids[0]
+            if rid not in skip_ids:
+                _activation_store.append(rid, layer_id, hidden_states[-1:])
+            return
+
+        # Multi-request prefill — get per-prompt lengths
+        llm_engine = (
+            getattr(engine, "engine", None)
+            or getattr(engine, "llm_engine", None)
+            or engine
+        )
+        scheduler = llm_engine.scheduler
+        if isinstance(scheduler, (list, tuple)):
+            scheduler = scheduler[0]
+
+        offset = 0
+        for seq_group in scheduler.running:
+            for seq in seq_group.seqs:
+                if seq.is_finished():
+                    continue
+                prompt_len = seq.get_prompt_len()
+                # Last position of this prompt in the flat batch
+                last_pos = offset + prompt_len - 1
+                if last_pos < n_tokens and seq_group.request_id not in skip_ids:
+                    _activation_store.append(
+                        seq_group.request_id, layer_id,
+                        hidden_states[last_pos : last_pos + 1],
+                    )
+                offset += prompt_len
+                # If we've consumed the full tensor, stop
+                if offset >= n_tokens:
+                    return
+    except Exception as e:
+        logging.getLogger(__name__).debug(
+            "first-decode-from-prefill capture failed on layer %d: %s",
+            layer_id, e,
+        )
+
+
 def _make_hook(engine, layer_id: int):
     """Return a forward hook closure for the given layer.
 
@@ -185,20 +239,37 @@ def _make_hook(engine, layer_id: int):
                             continue
                         token_hidden = hidden_states[i : i + 1]  # [1, H]
                         _activation_store.append(request_id, layer_id, token_hidden)
-            elif _include_prefill:
-                # Prefill step: n_tokens != n_running.
-                # Identify request(s) still in prefill phase.
-                prefilling = [rid for rid in running_ids if rid in skip_ids]
-                if len(prefilling) == 1:
-                    _activation_store.append_prefill(
-                        prefilling[0], layer_id, hidden_states
+            else:
+                # Prefill step (n_tokens != n_running).
+                #
+                # FIX: the very last position of each prompt's prefill is what
+                # predicts that request's FIRST generated token. Without
+                # capturing it here, the downstream collect() will see only
+                # N-1 rows for a request that generated N tokens, and time
+                # out waiting for the missing first one.
+                #
+                # Single-request prefill: hidden_states[-1] is the answer.
+                # Multi-request batched prefill: query each running seq's
+                # prompt length from the scheduler to find the boundary
+                # positions in the flat [total_prompt_tokens, H] tensor.
+                if _include_decode:
+                    _capture_first_decode_from_prefill(
+                        engine, hidden_states, layer_id, running_ids,
+                        skip_ids, n_running, n_tokens,
                     )
-                elif len(prefilling) > 1:
-                    logging.getLogger(__name__).debug(
-                        "Multiple concurrent prefills (%d) on layer %d — skipping.",
-                        len(prefilling), layer_id,
-                    )
-            # else: prefill step but _include_prefill is False — skip.
+
+                if _include_prefill:
+                    # Existing full-prefill capture (unchanged behaviour).
+                    prefilling = [rid for rid in running_ids if rid in skip_ids]
+                    if len(prefilling) == 1:
+                        _activation_store.append_prefill(
+                            prefilling[0], layer_id, hidden_states
+                        )
+                    elif len(prefilling) > 1:
+                        logging.getLogger(__name__).debug(
+                            "Multiple concurrent prefills (%d) on layer %d — skipping.",
+                            len(prefilling), layer_id,
+                        )
 
         except Exception as e:
             logging.getLogger(__name__).debug(
